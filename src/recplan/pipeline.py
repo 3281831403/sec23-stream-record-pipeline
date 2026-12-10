@@ -6,7 +6,8 @@ the run summary.
 
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+busy hour.  A refused line is counted under its first rejection reason and never
+reaches the index, so it cannot move the serialised structure or a later answer.
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+    rejected = 0
     for line in lines:
         kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
+        if kept:
+            records.extend(kept)
+        else:
+            rejected += 1
+            for code, count in dropped.items():
+                reasons[code] = reasons.get(code, 0) + count
+                break
     for position, record in enumerate(records):
         record["id"] = position
     index_obj = index_mod.build(records, meter=meter)
@@ -41,8 +47,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": rejected,
             "reject_reasons": reasons,
             "plans": 0,
             "candidates": 0,
@@ -52,6 +58,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def plan(state, spec):
     """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)

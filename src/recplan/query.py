@@ -1,14 +1,15 @@
 """plan validation and assembly.
 
-Validation is kept shallow on purpose: the caller is the entry point, the
-target table already types the target, and a deep check would duplicate the
-work.
+A request is checked before it reaches the index: the three documented keys must
+be present and no others, the target must be one of the target table's names,
+the floor must be an integer in range and the limit an integer between one and
+:data:`LIMIT_MAX`.  Anything else is refused without touching the counters, the
+cache or the serialised structure.
 
-Assembly walks the segment table, orders the result best first and trims it to the
-limit before the score floor is applied, so a floor never has to look at more
-entries than the caller asked for.
-
-One unit is charged per segment examined.
+Assembly reads only the target's posting list, starting at the first entry whose
+score meets the floor; because the list is already ordered best first it is
+trimmed to the limit straight away.  A cold request costs one unit per entry
+looked at; a warm one is served from the cache and costs nothing.
 """
 
 from __future__ import annotations
@@ -22,23 +23,34 @@ LIMIT_MAX = 50
 _FIELDS = ("target", "min_score", "limit")
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "target" not in spec or "min_score" not in spec or "limit" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["target"] not in index_mod.TARGET_BY_NAME:
+    if not isinstance(spec["target"], str) or spec["target"] not in index_mod.TARGET_BY_NAME:
         return False, "bad_target"
+    floor = spec["min_score"]
+    if not _is_int(floor) or floor < 0 or floor > SCORE_MAX:
+        return False, "bad_floor"
+    limit = spec["limit"]
+    if not _is_int(limit) or limit < 1 or limit > LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
-def _hit(record, name, score):
+def _hit(name, row):
+    score, segment, kbps = row
     return {
-        "id": record["segment"],
+        "id": segment,
         "target": name,
-        "score": round(float(score), 3),
-        "kbps": record["kbps"],
+        "score": score,
+        "kbps": kbps,
     }
 
 
@@ -48,15 +60,11 @@ def run(index, cache, spec, meter=None):
     name = spec["target"]
     limit = spec["limit"]
     floor = spec["min_score"]
-    lvl = index_mod.TARGET_BY_NAME[name]
 
     hits = cache.get(spec)
     if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, lvl)))
+        rows = index_mod.lookup(index, name, floor, limit)
+        meter.charge(len(rows))
+        hits = [_hit(name, row) for row in rows]
         cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+    return list(hits)
